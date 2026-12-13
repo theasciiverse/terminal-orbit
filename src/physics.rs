@@ -293,6 +293,36 @@ pub fn position_planets(world: &mut World) {
     }
 }
 
+/// The first planet the straight path from `a` to `b` enters (or starts in),
+/// with the point where it enters.
+fn first_planet_on_path(a: Vec3, b: Vec3, planets: &[Planet]) -> Option<(usize, Vec3)> {
+    let d = b - a;
+    let len2 = d.mag2();
+    let mut best: Option<(f64, usize)> = None;
+    for (i, p) in planets.iter().enumerate() {
+        if p.hidden || p.radius <= 0.0 { continue; }
+        let oc = a - p.pos;
+        let c = oc.mag2() - p.radius * p.radius;
+        let t = if c <= 0.0 {
+            0.0 // already inside at the start of the step
+        } else if len2 < 1e-18 {
+            continue;
+        } else {
+            // |a + t d - centre|^2 = r^2, smallest t in [0, 1]
+            let bq = oc.dot(d);
+            let disc = bq * bq - len2 * c;
+            if disc < 0.0 { continue; }
+            let t = (-bq - disc.sqrt()) / len2;
+            if !(0.0..=1.0).contains(&t) { continue; }
+            t
+        };
+        if best.map_or(true, |(bt, _)| t < bt) {
+            best = Some((t, i));
+        }
+    }
+    best.map(|(t, i)| (i, a + d * t))
+}
+
 /// Back to the start beside Earth, as player.c's InitPlayer: two Earth radii
 /// out along -X, level, nose to +X, still, full shields.  A mission with a
 /// `Player { }` line moves the ship on from here when it loads.
@@ -314,16 +344,20 @@ pub fn init_player(world: &mut World) {
 /// an explosion just above the surface, the bad news, and the mission
 /// starts over.  Returns true when it happened.  God mode (not vulnerable)
 /// lets the ship pass through, as in the original.
-pub fn check_cratered(world: &mut World) -> bool {
+///
+/// The whole step from `from` to the new position is checked, not just where
+/// it ends, so a fast ship (warp) cannot jump through a planet in one frame.
+pub fn check_cratered(world: &mut World, from: Vec3) -> bool {
     if !world.vulnerable || world.pending_mission.is_some() {
         return false;
     }
-    let Some(p) = crate::combat::missile::inside_planet(world.player.pos, &world.planets) else {
+    let to = world.player.pos;
+    let Some((p, hit)) = first_planet_on_path(from, to, &world.planets) else {
         return false;
     };
     let planet_pos = world.planets[p].pos;
     let radius = world.planets[p].radius;
-    let mut out = world.player.pos - planet_pos;
+    let mut out = hit - planet_pos;
     if out.mag2() < 1e-12 {
         out = Vec3::new(1.0, 0.0, 0.0);
     }
@@ -355,19 +389,44 @@ mod crater_tests {
     #[test]
     fn flying_into_a_planet_restarts_the_mission() {
         let mut w = world_inside_earth(true);
-        assert!(check_cratered(&mut w));
+        let here = w.player.pos;
+        assert!(check_cratered(&mut w, here));
         assert_eq!(w.pending_mission.as_deref(), Some("train01.msn"));
         assert!(w.message.text.contains("You hit Earth and died!"));
         // Back beside Earth, outside it, so the restart cannot loop.
         assert!(crate::combat::missile::inside_planet(w.player.pos, &w.planets).is_none());
         // Only once, not again every frame until the mission reloads.
-        assert!(!check_cratered(&mut w));
+        let here = w.player.pos;
+        assert!(!check_cratered(&mut w, here));
     }
 
     #[test]
     fn god_mode_flies_through() {
         let mut w = world_inside_earth(false);
-        assert!(!check_cratered(&mut w));
+        let here = w.player.pos;
+        assert!(!check_cratered(&mut w, here));
         assert!(w.pending_mission.is_none());
+    }
+
+    #[test]
+    fn a_fast_step_cannot_jump_through_a_planet() {
+        let mut w = world_inside_earth(true);
+        let earth = w.planets.iter().position(|p| p.name == "Earth").unwrap();
+        let (c, r) = (w.planets[earth].pos, w.planets[earth].radius);
+        // From one side of Earth to the other in a single step.
+        let from = c - Vec3::new(3.0 * r, 0.0, 0.0);
+        w.player.pos = c + Vec3::new(3.0 * r, 0.0, 0.0);
+        assert!(check_cratered(&mut w, from));
+        assert!(w.message.text.contains("Earth"));
+    }
+
+    #[test]
+    fn passing_beside_a_planet_is_safe() {
+        let mut w = world_inside_earth(true);
+        let earth = w.planets.iter().position(|p| p.name == "Earth").unwrap();
+        let (c, r) = (w.planets[earth].pos, w.planets[earth].radius);
+        let from = c + Vec3::new(-3.0 * r, 1.5 * r, 0.0);
+        w.player.pos = c + Vec3::new(3.0 * r, 1.5 * r, 0.0);
+        assert!(!check_cratered(&mut w, from));
     }
 }

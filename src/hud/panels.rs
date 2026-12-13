@@ -92,7 +92,7 @@ fn render_viewport(
 
     // In standard orbit the camera and ship drawing scale with the planet.
     let std_orbit = match autopilot {
-        AutopilotMode::Orbit { planet_idx } if orbit_cam => world.planets.get(planet_idx),
+        m if orbit_cam => m.planet().and_then(|i| world.planets.get(i)),
         _ => None,
     };
     let ship_scale = match std_orbit {
@@ -112,14 +112,10 @@ fn render_viewport(
         )
     } else if orbit_cam {
         // Focus point: the orbited planet, or a point far ahead if no autopilot.
-        let focus = match autopilot {
-            AutopilotMode::Orbit { planet_idx } => {
-                world.planets.get(planet_idx)
-                    .map(|p| p.pos)
-                    .unwrap_or_else(|| world.player.pos + world.player.view * 200.0)
-            }
-            AutopilotMode::Off => world.player.pos + world.player.view * 200.0,
-        };
+        let focus = autopilot.planet()
+            .and_then(|i| world.planets.get(i))
+            .map(|p| p.pos)
+            .unwrap_or_else(|| world.player.pos + world.player.view * 200.0);
         Camera::third_person(
             world.player.pos,
             world.player.view,
@@ -741,7 +737,7 @@ fn render_stats_panel(frame: &mut Frame, area: Rect, world: &World, autopilot: A
     }
 
     // Autopilot status row.
-    if let AutopilotMode::Orbit { planet_idx } = autopilot {
+    if let Some(planet_idx) = autopilot.planet() {
         let (planet_name, altitude_km, target_km) = world.planets.get(planet_idx)
             .map(|pl| {
                 let r = (p.pos - pl.pos).mag2().sqrt();
@@ -749,13 +745,15 @@ fn render_stats_panel(frame: &mut Frame, area: Rect, world: &World, autopilot: A
                 (pl.name.as_str(), (r - pl.radius) * KM_TO_UNITS1, (target - pl.radius) * KM_TO_UNITS1)
             })
             .unwrap_or(("?", 0.0, 0.0));
-        let phase = if (altitude_km - target_km).abs() < 0.05 * target_km.max(1.0) {
-            "Standard orbit"
+        let (phase, key) = if matches!(autopilot, AutopilotMode::Leave { .. }) {
+            ("Breaking orbit", "G for the helm")
+        } else if (altitude_km - target_km).abs() < 0.05 * target_km.max(1.0) {
+            ("Standard orbit", "G to break orbit")
         } else {
-            "Entering orbit"
+            ("Entering orbit", "G to break orbit")
         };
         lines.push(Line::from(Span::styled(
-            format!(" [AUTOPILOT]  {}: {}, altitude {:.0} km  (G to release)", phase, planet_name, altitude_km),
+            format!(" [AUTOPILOT]  {}: {}, altitude {:.0} km  ({})", phase, planet_name, altitude_km, key),
             Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         )));
     }

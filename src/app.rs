@@ -179,11 +179,19 @@ fn game_loop(term: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()
             // Autopilot overrides manual input when engaged.
             if autopilot != AutopilotMode::Off {
                 input = InputState::default();
-                tick_autopilot(&mut world, autopilot, dt);
+                let next = tick_autopilot(&mut world, autopilot, dt);
+                if let (AutopilotMode::Leave { planet_idx }, AutopilotMode::Off) = (autopilot, next) {
+                    // Clear of the planet: back to the cockpit, helm to the player.
+                    let name = world.planets.get(planet_idx).map(|p| p.name.clone()).unwrap_or_default();
+                    crate::ui::console::console_add(&mut world, format!("Clear of {}. You have the helm.", name));
+                    orbit_cam = false;
+                }
+                autopilot = next;
             }
             input.apply_to_player(&mut world.player);
+            let pos_before = world.player.pos;
             move_player(&mut world);
-            if crate::physics::check_cratered(&mut world) {
+            if crate::physics::check_cratered(&mut world, pos_before) {
                 autopilot = AutopilotMode::Off;
             }
             move_targets(&mut world);
@@ -409,9 +417,15 @@ fn handle_playing_event(
                 }
             }
             KeyCode::Char('g') => {
-                // Toggle orbit autopilot on nearest planet.
-                if *autopilot != AutopilotMode::Off {
+                // Off: fly to orbit round the nearest planet.  In orbit: break
+                // orbit and climb clear.  While climbing: the helm at once.
+                if let AutopilotMode::Orbit { planet_idx } = *autopilot {
+                    *autopilot = AutopilotMode::Leave { planet_idx };
+                    crate::ui::console::console_add(world, "Breaking orbit");
+                } else if *autopilot != AutopilotMode::Off {
                     *autopilot = AutopilotMode::Off;
+                    *orbit_cam = false;
+                    crate::ui::console::console_add(world, "You have the helm.");
                 } else if let Some(idx) = find_nearest_planet(world) {
                     world.full_stop = false;
                     *autopilot = AutopilotMode::Orbit { planet_idx: idx };

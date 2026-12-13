@@ -2,11 +2,30 @@ use crate::constants::{G, RMIN};
 use crate::math::Vec3;
 use crate::types::World;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum AutopilotMode {
     Off,
+    /// Fly to standard orbit and hold it.
     Orbit { planet_idx: usize },
+    /// Break orbit: climb away from the planet to LEAVE_RADIUS, then hand
+    /// the helm back.
+    Leave { planet_idx: usize },
 }
+
+impl AutopilotMode {
+    /// The planet being orbited or left, if any.
+    pub fn planet(self) -> Option<usize> {
+        match self {
+            AutopilotMode::Off => None,
+            AutopilotMode::Orbit { planet_idx } | AutopilotMode::Leave { planet_idx } => Some(planet_idx),
+        }
+    }
+}
+
+/// Breaking orbit ends this far out, in planet radii.
+pub const LEAVE_RADIUS: f64 = 3.0;
+/// Climb speed while breaking orbit, in planet radii per second.
+const LEAVE_CLIMB: f64 = 0.6;
 
 /// Find the index of the nearest non-hidden planet with mass.
 pub fn find_nearest_planet(world: &World) -> Option<usize> {
@@ -51,9 +70,61 @@ fn circular_speed(mass: f64, r: f64, dt: f64) -> f64 {
 /// plus a radial term closing the gap to standard-orbit radius and a Z term
 /// settling into the planet's equatorial plane.  The ship eases toward that
 /// velocity, nose prograde and dorsal side away from the planet.
-pub fn tick_autopilot(world: &mut World, mode: AutopilotMode, dt: f64) {
-    let AutopilotMode::Orbit { planet_idx } = mode else { return };
-    if planet_idx >= world.planets.len() { return; }
+/// Returns the mode for the next frame: Leave turns to Off once clear.
+pub fn tick_autopilot(world: &mut World, mode: AutopilotMode, dt: f64) -> AutopilotMode {
+    match mode {
+        AutopilotMode::Off => AutopilotMode::Off,
+        AutopilotMode::Orbit { planet_idx } => {
+            if planet_idx < world.planets.len() { tick_orbit(world, planet_idx, dt); }
+            mode
+        }
+        AutopilotMode::Leave { planet_idx } => {
+            if planet_idx >= world.planets.len() { return AutopilotMode::Off; }
+            if tick_leave(world, planet_idx, dt) { AutopilotMode::Off } else { mode }
+        }
+    }
+}
+
+/// Break orbit: keep the orbital speed along the equator, climb straight out
+/// from the planet, nose half up and half ahead.  True once LEAVE_RADIUS out.
+fn tick_leave(world: &mut World, planet_idx: usize, dt: f64) -> bool {
+    let planet_pos = world.planets[planet_idx].pos;
+    let planet_mass = world.planets[planet_idx].mass;
+    let radius = world.planets[planet_idx].radius;
+
+    let offset = world.player.pos - planet_pos;
+    let r = offset.mag2().sqrt().max(1e-9);
+    if r >= LEAVE_RADIUS * radius {
+        return true;
+    }
+    let out = offset / r;
+    let z_hat = Vec3::new(0.0, 0.0, 1.0);
+    let mut flat = Vec3::new(offset.x, offset.y, 0.0);
+    if flat.mag2() < 1e-12 {
+        flat = Vec3::new(1.0, 0.0, 0.0);
+    }
+    let heading = flat.normalize().cross(z_hat).normalize();
+    let along = if world.gravity { circular_speed(planet_mass, r, dt) } else { world.player.vel.dot(heading).max(0.0) };
+    let target = heading * along + out * (LEAVE_CLIMB * radius);
+
+    let alpha = (dt / TAU).min(1.0);
+    world.player.vel = world.player.vel + (target - world.player.vel) * alpha;
+
+    let aim = (out + heading).normalize();
+    let beta = (dt * 2.0).min(1.0);
+    let blended = world.player.view + (aim - world.player.view) * beta;
+    if blended.mag2() > 1e-10 {
+        world.player.view = blended.normalize();
+    }
+    let right = z_hat.cross(world.player.view);
+    if right.mag2() > 1e-10 {
+        world.player.right = right.normalize();
+        world.player.up = world.player.view.cross(world.player.right).normalize();
+    }
+    false
+}
+
+fn tick_orbit(world: &mut World, planet_idx: usize, dt: f64) {
 
     let planet_pos = world.planets[planet_idx].pos;
     let planet_mass = world.planets[planet_idx].mass;
@@ -163,5 +234,33 @@ mod tests {
             worst = worst.max((radius(&w, earth) - target).abs() / target);
         }
         assert!(worst < 0.05, "orbit drifted {:.1}% from standard radius", worst * 100.0);
+    }
+
+    #[test]
+    fn breaking_orbit_climbs_clear_and_hands_back_the_helm() {
+        for gravity in [true, false] {
+            let (mut w, earth) = world_near_earth(Vec3::new(3.0, 0.0, 0.0));
+            w.gravity = gravity;
+            fly(&mut w, AutopilotMode::Orbit { planet_idx: earth }, 40.0);
+            let r_earth = w.planets[earth].radius;
+
+            let mut mode = AutopilotMode::Leave { planet_idx: earth };
+            let mut secs = 0.0;
+            while mode != AutopilotMode::Off {
+                let dt = w.delta_t;
+                mode = tick_autopilot(&mut w, mode, dt);
+                move_player(&mut w);
+                secs += w.delta_t;
+                assert!(radius(&w, earth) > r_earth, "gravity {gravity}: touched the planet while leaving");
+                assert!(secs < 30.0, "gravity {gravity}: still leaving after 30 s");
+            }
+            assert!(radius(&w, earth) >= LEAVE_RADIUS * r_earth * 0.99);
+
+            // Hands off for a minute: the ship must not fall back in.
+            for _ in 0..(60.0 / w.delta_t) as usize {
+                move_player(&mut w);
+                assert!(radius(&w, earth) > 1.5 * r_earth, "gravity {gravity}: fell back after release");
+            }
+        }
     }
 }
