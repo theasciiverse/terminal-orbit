@@ -60,6 +60,7 @@ it from the repository folder.
 | `G` | Toggle orbit autopilot (locks onto nearest planet) |
 | `C` | Toggle third-person camera (in orbit: cycle the two orbit shots and the cockpit) |
 | `T` | Toggle planet textures (raycasted PPM maps) |
+| `R` | How the planet surfaces are drawn: half blocks, quarters, sextants, Braille on colour or blocks |
 | `B` | Toggle constellation lines |
 | `N` | Toggle names (planets, targets, constellation labels) |
 | `O` | Toggle orrery (top-down solar system view) |
@@ -84,7 +85,7 @@ Ships, planets, and orbital paths rendered as Unicode braille dot clusters at 2Ã
 Press `B` to overlay IAU stick-figure constellation lines for 14 major constellations. Press `N` to add constellation name labels.
 
 ### Planet Textures
-Press `T` to switch from wireframe to full-viewport raycasted textures. Each planet is ray-sphere intersected per terminal cell, UV-mapped with oblicity rotation, and lit with Lambert diffuse from Sol (40% ambient so night side stays visible). 38 planet maps included.
+Press `T` to switch from wireframe to full-viewport raycasted textures. Each planet is ray-sphere intersected per terminal cell, UV-mapped with oblicity rotation, and lit with Lambert diffuse from Sol (40% ambient so night side stays visible). 38 planet maps included. The rim is drawn in Braille dots, as finely as the stars and ships around it; inside it, `R` picks how the surface is drawn: half blocks (two colours a cell, top and bottom), quarters, sextants, Braille dots on colour (eight samples a cell) or plain blocks.
 
 ### Orbit Autopilot
 Press `G` and the ship flies itself into standard orbit around the nearest planet: a westward equatorial circle at 1.25 planet radii, flying level along the equator with its top to north. The orbit speed matches the game's own gravity, so the orbit holds after you press `G` again to release it (with gravity on in the prefs). `G` also switches to the standard-orbit camera, the classic starship-in-orbit shot looking across the ship at the planet, north up. `C` cycles two shots and the cockpit: from above and slightly behind with the planet filling the left, then from below and slightly in front with the planet on the right. Both scale with the planet, so they look the same at Earth or Phobos. Press `T` for the textured planet.

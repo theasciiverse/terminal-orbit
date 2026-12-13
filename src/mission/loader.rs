@@ -736,7 +736,10 @@ mod tests {
             if name == "template.msn" {
                 continue; // a commented example pointing at made-up files
             }
-            let world = load(&name);
+            let mut world = make_world();
+            crate::physics::init_player(&mut world);
+            load_mission(&mut world, &name, Path::new("missions"), Path::new("models"))
+                .unwrap_or_else(|e| panic!("{} failed to load: {}", name, e));
             for ev in world.events.iter().filter(|e| e.pending) {
                 for a in &ev.actions {
                     if a.kind == EventActionKind::LoadMission {
@@ -753,6 +756,12 @@ mod tests {
                     }
                 }
             }
+            // The player must not start inside a planet: crashing into one
+            // restarts the mission, so that would loop forever.
+            assert!(
+                crate::combat::missile::inside_planet(world.player.pos, &world.planets).is_none(),
+                "{} starts the player inside a planet", name
+            );
             // Every route stop must name a real object.
             for t in world.targets.iter().filter(|t| t.age > 0.0) {
                 for stop in &t.route {

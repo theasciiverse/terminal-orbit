@@ -292,3 +292,82 @@ pub fn position_planets(world: &mut World) {
         }
     }
 }
+
+/// Back to the start beside Earth, as player.c's InitPlayer: two Earth radii
+/// out along -X, level, nose to +X, still, full shields.  A mission with a
+/// `Player { }` line moves the ship on from here when it loads.
+pub fn init_player(world: &mut World) {
+    let earth = world.planets.iter().position(|p| p.name == "Earth").unwrap_or(3.min(world.planets.len().saturating_sub(1)));
+    if let Some(e) = world.planets.get(earth) {
+        world.player.pos = e.pos - Vec3::new(2.0 * e.radius, 0.0, 0.0);
+    }
+    world.player.up = Vec3::new(0.0, 0.0, 1.0);
+    world.player.view = Vec3::new(1.0, 0.0, 0.0);
+    world.player.right = world.player.up.cross(world.player.view).normalize();
+    world.player.vel = Vec3::zero();
+    world.player.throttle = 0.0;
+    world.player.shields = 100.0;
+    world.player.maxshields = 100.0;
+}
+
+/// See if the player cratered on a planet, as player.c does after moving:
+/// an explosion just above the surface, the bad news, and the mission
+/// starts over.  Returns true when it happened.  God mode (not vulnerable)
+/// lets the ship pass through, as in the original.
+pub fn check_cratered(world: &mut World) -> bool {
+    if !world.vulnerable || world.pending_mission.is_some() {
+        return false;
+    }
+    let Some(p) = crate::combat::missile::inside_planet(world.player.pos, &world.planets) else {
+        return false;
+    };
+    let planet_pos = world.planets[p].pos;
+    let radius = world.planets[p].radius;
+    let mut out = world.player.pos - planet_pos;
+    if out.mag2() < 1e-12 {
+        out = Vec3::new(1.0, 0.0, 0.0);
+    }
+    let at = planet_pos + out.normalize() * (radius * 1.05);
+    crate::combat::explosions::spawn_boom(world, at, 1.0);
+
+    init_player(world);
+    world.pending_mission = Some(world.mission_file.clone());
+    world.message.text = format!("You hit {} and died! Restarting mission.", world.planets[p].name);
+    world.message.age = 0.0;
+    true
+}
+
+#[cfg(test)]
+mod crater_tests {
+    use super::*;
+
+    fn world_inside_earth(vulnerable: bool) -> World {
+        let mut w = World::new();
+        crate::planet_data::init_weapons(&mut w);
+        crate::planet_data::reset_planets(&mut w);
+        let earth = w.planets.iter().position(|p| p.name == "Earth").unwrap();
+        w.player.pos = w.planets[earth].pos + Vec3::new(w.planets[earth].radius * 0.5, 0.0, 0.0);
+        w.vulnerable = vulnerable;
+        w.mission_file = "train01.msn".to_string();
+        w
+    }
+
+    #[test]
+    fn flying_into_a_planet_restarts_the_mission() {
+        let mut w = world_inside_earth(true);
+        assert!(check_cratered(&mut w));
+        assert_eq!(w.pending_mission.as_deref(), Some("train01.msn"));
+        assert!(w.message.text.contains("You hit Earth and died!"));
+        // Back beside Earth, outside it, so the restart cannot loop.
+        assert!(crate::combat::missile::inside_planet(w.player.pos, &w.planets).is_none());
+        // Only once, not again every frame until the mission reloads.
+        assert!(!check_cratered(&mut w));
+    }
+
+    #[test]
+    fn god_mode_flies_through() {
+        let mut w = world_inside_earth(false);
+        assert!(!check_cratered(&mut w));
+        assert!(w.pending_mission.is_none());
+    }
+}

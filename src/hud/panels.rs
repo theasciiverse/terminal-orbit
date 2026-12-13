@@ -238,6 +238,97 @@ fn raycast_planet(ray_origin: Vec3, ray_dir: Vec3, center: Vec3, radius: f64) ->
     else { None }
 }
 
+/// How a planet's surface is drawn inside its rim (the rim is always Braille).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum TextureMode { Half, Quarters, Sextants, Braille, Blocks }
+
+impl TextureMode {
+    const ALL: [TextureMode; 5] = [
+        TextureMode::Half, TextureMode::Quarters, TextureMode::Sextants,
+        TextureMode::Braille, TextureMode::Blocks,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            TextureMode::Half     => "half blocks",
+            TextureMode::Quarters => "quarters",
+            TextureMode::Sextants => "sextants",
+            TextureMode::Braille  => "Braille on colour",
+            TextureMode::Blocks   => "blocks",
+        }
+    }
+    /// Samples per cell, (columns, rows).
+    fn grid(self) -> (usize, usize) {
+        match self {
+            TextureMode::Half     => (1, 2),
+            TextureMode::Quarters => (2, 2),
+            TextureMode::Sextants => (2, 3),
+            TextureMode::Braille  => (2, 4),
+            TextureMode::Blocks   => (1, 1),
+        }
+    }
+}
+
+static TEXTURE_MODE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn texture_mode() -> TextureMode {
+    TextureMode::ALL[TEXTURE_MODE.load(std::sync::atomic::Ordering::Relaxed) % TextureMode::ALL.len()]
+}
+
+/// Step to the next drawing mode (the R key) and return it.
+pub fn cycle_texture_mode() -> TextureMode {
+    let n = (TEXTURE_MODE.load(std::sync::atomic::Ordering::Relaxed) + 1) % TextureMode::ALL.len();
+    TEXTURE_MODE.store(n, std::sync::atomic::Ordering::Relaxed);
+    TextureMode::ALL[n]
+}
+
+/// One cell from its samples (row by row, left to right): the samples are split
+/// into a lighter and a darker group, the glyph shows the lighter ones in the
+/// foreground colour over the darker ones' background colour.
+fn two_colour_glyph(mode: TextureMode, s: &[(u8, u8, u8)]) -> (char, Color, Color) {
+    let lum = |c: &(u8, u8, u8)| 0.299 * c.0 as f64 + 0.587 * c.1 as f64 + 0.114 * c.2 as f64;
+    let avg = |v: &[(u8, u8, u8)]| -> Color {
+        let n = v.len().max(1) as u32;
+        let (r, g, b) = v.iter().fold((0u32, 0u32, 0u32), |a, c| (a.0 + c.0 as u32, a.1 + c.1 as u32, a.2 + c.2 as u32));
+        Color::Rgb((r / n) as u8, (g / n) as u8, (b / n) as u8)
+    };
+    if mode == TextureMode::Blocks || s.len() == 1 {
+        let c = avg(s);
+        return ('█', c, c);
+    }
+    let mean = s.iter().map(lum).sum::<f64>() / s.len() as f64;
+    let mut mask = 0usize;
+    let (mut light, mut dark) = (Vec::new(), Vec::new());
+    for (i, c) in s.iter().enumerate() {
+        if lum(c) >= mean { mask |= 1 << i; light.push(*c); } else { dark.push(*c); }
+    }
+    let full = (1usize << s.len()) - 1;
+    if mask == full || mask == 0 {
+        let c = avg(s);
+        return ('█', c, c);
+    }
+    let ch = match mode {
+        TextureMode::Half => if mask == 1 { '▀' } else { '▄' },
+        TextureMode::Quarters => [' ', '▘', '▝', '▀', '▖', '▌', '▞', '▛',
+                                  '▗', '▚', '▐', '▜', '▄', '▙', '▟', '█'][mask],
+        TextureMode::Sextants => match mask {
+            21 => '▌',
+            42 => '▐',
+            m => {
+                let skip = (m > 21) as u32 + (m > 42) as u32;
+                char::from_u32(0x1FB00 + m as u32 - 1 - skip).unwrap_or('█')
+            }
+        },
+        TextureMode::Braille => {
+            // samples come row by row as (col 0, col 1); map to dot bits
+            const BIT: [u32; 8] = [0x01, 0x08, 0x02, 0x10, 0x04, 0x20, 0x40, 0x80];
+            let bits = (0..8).filter(|i| mask & (1 << i) != 0).map(|i| BIT[i]).sum::<u32>();
+            char::from_u32(0x2800 + bits).unwrap_or('█')
+        }
+        TextureMode::Blocks => '█',
+    };
+    (ch, avg(&light), avg(&dark))
+}
+
 /// Render textured planets by raycasting every viewport cell against all planet spheres.
 /// No bounding box: correct for any viewing angle, handles partial off-screen planets.
 fn render_planets_textured(
@@ -272,66 +363,122 @@ fn render_planets_textured(
 
     let w = area.width as f64;
     let h = area.height as f64;
-    let buf = frame.buffer_mut();
 
+    // Colour of the nearest planet seen along the ray through viewport point
+    // (fx, fy), measured in cells from the top left; None for empty space.
+    let sample = |fx: f64, fy: f64| -> Option<(u8, u8, u8)> {
+        let ndc_x = (fx / w) * 2.0 - 1.0;
+        let ndc_y = 1.0 - (fy / h) * 2.0;
+        let ray_dir = (camera.view
+            + camera.right * (ndc_x * camera.aspect / camera.fov_scale)
+            + camera.up    * (ndc_y           / camera.fov_scale))
+            .normalize();
+
+        let mut best_t = f64::MAX;
+        let mut best: Option<(u8, u8, u8)> = None;
+        for vp in &visible {
+            let Some(t) = raycast_planet(camera.pos, ray_dir, vp.planet.pos, vp.planet.radius) else { continue };
+            if t >= best_t { continue; }
+            best_t = t;
+
+            let hit    = camera.pos + ray_dir * t;
+            let normal = (hit - vp.planet.pos) / vp.planet.radius;
+
+            // Rotate normal by planet oblicity (X-axis) before UV mapping.
+            let ob  = vp.planet.oblicity.to_radians();
+            let nx  = normal.x;
+            let ny  = normal.y * ob.cos() + normal.z * ob.sin();
+            let nz  = -normal.y * ob.sin() + normal.z * ob.cos();
+            let u   = (nx.atan2(nz) + PI) / (2.0 * PI);
+            let v   = (ny.asin() + PI / 2.0) / PI;
+
+            let diffuse    = normal.dot(vp.sun_dir).max(0.0);
+            // 0.40 ambient so the night side stays visible in cinematic view.
+            let brightness = (0.40 + diffuse * 0.60).min(1.0);
+
+            let (r, g, b) = if let Some(tex) = vp.texture {
+                tex.sample(u, v)
+            } else {
+                match planet_color(&vp.planet.name) {
+                    Color::Rgb(r, g, b) => (r, g, b),
+                    _ => (120, 120, 120),
+                }
+            };
+            best = Some((
+                (r as f64 * brightness) as u8,
+                (g as f64 * brightness) as u8,
+                (b as f64 * brightness) as u8,
+            ));
+        }
+        best
+    };
+
+    fn average(cols: &[(u8, u8, u8)]) -> Color {
+        let n = cols.len().max(1) as u32;
+        let (r, g, b) = cols.iter().fold((0u32, 0u32, 0u32), |a, c| {
+            (a.0 + c.0 as u32, a.1 + c.1 as u32, a.2 + c.2 as u32)
+        });
+        Color::Rgb((r / n) as u8, (g / n) as u8, (b / n) as u8)
+    }
+
+    // Braille dot bits by (column, row) inside a cell.
+    const DOT: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
+
+    let buf = frame.buffer_mut();
     for cy in 0..area.height {
         for cx in 0..area.width {
-            // NDC of cell centre.
-            let ndc_x = ((cx as f64 + 0.5) / w) * 2.0 - 1.0;
-            let ndc_y = 1.0 - ((cy as f64 + 0.5) / h) * 2.0;
-
-            // World-space ray direction for this cell.
-            let ray_dir = (camera.view
-                + camera.right * (ndc_x * camera.aspect / camera.fov_scale)
-                + camera.up    * (ndc_y           / camera.fov_scale))
-                .normalize();
-
-            // Find nearest planet hit.
-            let mut best_t = f64::MAX;
-            let mut best_color: Option<Color> = None;
-
-            for vp in &visible {
-                let Some(t) = raycast_planet(camera.pos, ray_dir, vp.planet.pos, vp.planet.radius) else { continue };
-                if t >= best_t { continue; }
-                best_t = t;
-
-                let hit    = camera.pos + ray_dir * t;
-                let normal = (hit - vp.planet.pos) / vp.planet.radius;
-
-                // Rotate normal by planet oblicity (X-axis) before UV mapping.
-                let ob  = vp.planet.oblicity.to_radians();
-                let nx  = normal.x;
-                let ny  = normal.y * ob.cos() + normal.z * ob.sin();
-                let nz  = -normal.y * ob.sin() + normal.z * ob.cos();
-                let u   = (nx.atan2(nz) + PI) / (2.0 * PI);
-                let v   = (ny.asin() + PI / 2.0) / PI;
-
-                let diffuse    = normal.dot(vp.sun_dir).max(0.0);
-                // 0.40 ambient so the night side stays visible in cinematic view.
-                let brightness = (0.40 + diffuse * 0.60).min(1.0);
-
-                let (r, g, b) = if let Some(tex) = vp.texture {
-                    tex.sample(u, v)
-                } else {
-                    match planet_color(&vp.planet.name) {
-                        Color::Rgb(r, g, b) => (r, g, b),
-                        _ => (120, 120, 120),
-                    }
-                };
-                let r = (r as f64 * brightness) as u8;
-                let g = (g as f64 * brightness) as u8;
-                let b = (b as f64 * brightness) as u8;
-                best_color = Some(Color::Rgb(r, g, b));
-            }
-
-            if let Some(color) = best_color {
-                let screen_x = area.x + cx;
-                let screen_y = area.y + cy;
-                if let Some(cell) = buf.cell_mut(ratatui::layout::Position { x: screen_x, y: screen_y }) {
-                    cell.set_char('█');
-                    cell.set_fg(color);
-                    cell.set_bg(Color::Black);
+            // Eight samples per cell, one per Braille dot.
+            let mut hits = [[None; 4]; 2];
+            let mut n_hit = 0;
+            for (col, hits_col) in hits.iter_mut().enumerate() {
+                for (row, hit) in hits_col.iter_mut().enumerate() {
+                    let fx = cx as f64 + 0.25 + 0.5 * col as f64;
+                    let fy = cy as f64 + 0.125 + 0.25 * row as f64;
+                    *hit = sample(fx, fy);
+                    if hit.is_some() { n_hit += 1; }
                 }
+            }
+            if n_hit == 0 { continue; }
+
+            let Some(cell) = buf.cell_mut(ratatui::layout::Position { x: area.x + cx, y: area.y + cy }) else { continue };
+            if n_hit == 8 {
+                // Inside the planet: the surface in the chosen drawing mode.
+                let mode = texture_mode();
+                let (gc, gr) = mode.grid();
+                let samples: Vec<(u8, u8, u8)> = if mode == TextureMode::Braille {
+                    // Reuse the eight dot samples, in the glyph's bit order.
+                    (0..4).flat_map(|r| (0..2).map(move |c| (c, r)))
+                        .map(|(c, r)| hits[c][r].unwrap_or((0, 0, 0))).collect()
+                } else {
+                    let mut v = Vec::with_capacity(gc * gr);
+                    for r in 0..gr {
+                        for c in 0..gc {
+                            let fx = cx as f64 + (c as f64 + 0.5) / gc as f64;
+                            let fy = cy as f64 + (r as f64 + 0.5) / gr as f64;
+                            v.push(sample(fx, fy).unwrap_or((0, 0, 0)));
+                        }
+                    }
+                    v
+                };
+                let (ch, fg, bg) = two_colour_glyph(mode, &samples);
+                cell.set_char(ch);
+                cell.set_fg(fg);
+                cell.set_bg(bg);
+            } else {
+                // The rim: Braille dots where the planet is, so the edge is
+                // drawn as finely as the stars and ships around it.
+                let mut bits = 0u8;
+                let mut cols = Vec::with_capacity(8);
+                for col in 0..2 {
+                    for row in 0..4 {
+                        if let Some(c) = hits[col][row] {
+                            bits |= DOT[col][row];
+                            cols.push(c);
+                        }
+                    }
+                }
+                cell.set_char(char::from_u32(0x2800 + bits as u32).unwrap_or(' '));
+                cell.set_fg(average(&cols));
             }
         }
     }
@@ -378,6 +525,15 @@ fn render_braille_direct(frame: &mut Frame, area: Rect, canvas: &BrailleCanvas, 
                 let screen_x = area.x + col_idx as u16;
                 if screen_x >= area.x + area.width { break; }
                 if let Some(cell) = buf.cell_mut(ratatui::layout::Position { x: screen_x, y: screen_y }) {
+                    // Over the planet's surface (a glyph in two of its colours)
+                    // keep their blend as the background, so the dots
+                    // sit on the planet instead of in a black box.
+                    {
+                        if let (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) = (cell.fg, cell.bg) {
+                            let m = |a: u8, b: u8| ((a as u16 + b as u16) / 2) as u8;
+                            cell.set_bg(Color::Rgb(m(r1, r2), m(g1, g2), m(b1, b2)));
+                        }
+                    }
                     cell.set_char(ch);
                     cell.set_fg(color);
                 }
@@ -616,7 +772,7 @@ fn render_stats_panel(frame: &mut Frame, area: Rect, world: &World, autopilot: A
             world.mission_file
         )));
         lines.push(Line::from(format!(
-            "{}[G orbit  C cam  T texture  B constellations  N names  M msg  Q quit]",
+            "{}[G orbit  C cam  T texture  R surface  B constellations  N names  M msg  Q quit]",
             indent
         )));
     }

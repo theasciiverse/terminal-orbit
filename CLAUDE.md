@@ -78,6 +78,7 @@ BOOM_TIME=1.0s, CONSAGE=3.0s (console message fade), MAXDELTAT=0.1s
 | G | Toggle orbit autopilot (flies to standard orbit, 1.25 planet radii) |
 | C | Toggle third-person camera; in orbit cycles shot Above, shot Below, cockpit |
 | T | Toggle planet textures |
+| R | Cycle the planet surface drawing: half blocks, quarters, sextants, Braille on colour, blocks (rim always Braille) |
 | B | Toggle constellation lines |
 | N | Toggle names (planets, targets, constellation labels) |
 | O | Toggle orrery |

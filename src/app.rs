@@ -183,6 +183,9 @@ fn game_loop(term: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()
             }
             input.apply_to_player(&mut world.player);
             move_player(&mut world);
+            if crate::physics::check_cratered(&mut world) {
+                autopilot = AutopilotMode::Off;
+            }
             move_targets(&mut world);
             move_missiles(&mut world);
             move_booms(&mut world);
@@ -385,6 +388,11 @@ fn handle_playing_event(
             KeyCode::Char('o')                  => *show_orrery  = !*show_orrery,
             KeyCode::Char('n')                  => *show_names   = !*show_names,
             KeyCode::Char('t')                  => *show_texture = !*show_texture,
+            KeyCode::Char('r') => {
+                let mode = crate::hud::panels::cycle_texture_mode();
+                *show_texture = true;
+                crate::ui::console::console_add(world, &format!("Surface: {}", mode.name()));
+            }
             KeyCode::Char('c') => {
                 // In orbit C cycles the two standard-orbit shots and the cockpit.
                 if *autopilot != AutopilotMode::Off {

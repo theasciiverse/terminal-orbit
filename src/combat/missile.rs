@@ -69,7 +69,7 @@ pub fn move_missiles(world: &mut World) {
 }
 
 /// Returns `Some(planet_idx)` if `pos` is inside any planet's radius.
-fn inside_planet(pos: Vec3, planets: &[Planet]) -> Option<usize> {
+pub(crate) fn inside_planet(pos: Vec3, planets: &[Planet]) -> Option<usize> {
     for (i, p) in planets.iter().enumerate() {
         if p.hidden { continue; }
         let dp = pos - p.pos;
