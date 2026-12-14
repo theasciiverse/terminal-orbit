@@ -23,7 +23,9 @@ const ORBIT_ART: &str = r#"   ___  ____  ____  ___  ____
 
 const SUBTITLE: &str = "Space Combat Simulator, lovingly translated to TUI\n  Originally by Steve Belczyk (1999)";
 
-pub const TITLE_OPTIONS: &[&str] = &["New Game", "Episode Two", "Load Game", "Quit"];
+pub const TITLE_OPTIONS: &[&str] = &["New Game", "Episode Two", "Load Game", "Surfaces", "Quit"];
+/// Where "Surfaces" sits in the title menu.
+pub const SURFACES_ITEM: usize = 3;
 
 /// Pad all lines of an art block to the block's own max width, then
 /// center the whole block.  Keeps internal letter-column alignment
@@ -38,7 +40,7 @@ fn art_lines(art: &str, color: Color) -> Vec<Line<'static>> {
         .collect()
 }
 
-pub fn render_title(frame: &mut Frame, sel: usize, saves: &[SaveSlot]) {
+pub fn render_title(frame: &mut Frame, sel: usize, saves: &[SaveSlot], surface: &str) {
     let area = frame.area();
     frame.render_widget(Clear, area);
 
@@ -96,10 +98,20 @@ pub fn render_title(frame: &mut Frame, sel: usize, saves: &[SaveSlot]) {
 
     for (i, opt) in TITLE_OPTIONS.iter().enumerate() {
         let disabled = i == 2 && saves.is_empty();
-        let padded = format!("{:<width$}", opt, width = max_opt);
+        // Every line as wide as the widest, so the centred menu lines up:
+        // the name, then the Surfaces choice or the "no saves" note.
+        let full = max_opt + 2 + "< Braille on colour >".len();
+        let note = if i == SURFACES_ITEM {
+            format!("< {} >", crate::config::surface_label(surface))
+        } else if disabled {
+            "(no saves)".to_string()
+        } else {
+            String::new()
+        };
+        let padded = format!("{:<full$}", format!("{:<max_opt$}  {}", opt, note), full = full);
         let line = if disabled {
             Line::from(Span::styled(
-                format!("    {}  (no saves)", padded),
+                format!("    {}  ", padded),
                 Style::default().fg(Color::DarkGray),
             ))
         } else if i == sel {
@@ -120,7 +132,7 @@ pub fn render_title(frame: &mut Frame, sel: usize, saves: &[SaveSlot]) {
 
     menu_lines.push(Line::from(""));
     menu_lines.push(Line::from(Span::styled(
-        "[↑/↓] Navigate   [Enter] Select   [Q] Quit",
+        "[↑/↓] Navigate   [Enter] Select   [←/→] Change   [Q] Quit",
         Style::default().fg(Color::DarkGray),
     )));
 

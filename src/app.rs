@@ -25,7 +25,7 @@ use crate::types::World;
 use crate::ui::{
     briefing,
     console::{advance_console, console_add},
-    title_screen::{render_load_menu, render_title, TITLE_OPTIONS},
+    title_screen::{render_load_menu, render_title, SURFACES_ITEM, TITLE_OPTIONS},
 };
 
 const FRAME: Duration = Duration::from_millis(33);
@@ -75,7 +75,8 @@ fn game_loop(term: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()
     let mut dense_stars = prefs.dense_stars;
     let mut show_orrery = false;
     let mut show_names = false;
-    let mut show_texture = false;
+    apply_surface(&prefs);
+    let mut show_texture = prefs.surface != "wireframe";
     let mut show_lines  = false;
     let mut paused = false;
     let mut orbit_cam = false;
@@ -93,7 +94,7 @@ fn game_loop(term: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()
         };
 
         term.draw(|frame| match &screen {
-            Screen::Title(sel) => render_title(frame, *sel, &saves_cache),
+            Screen::Title(sel) => render_title(frame, *sel, &saves_cache, &prefs.surface),
             Screen::Briefing { scores } => briefing::render(frame, &world, scores),
             Screen::Playing => {
                 crate::hud::panels::render(frame, &world, &stars, dense_stars, show_orrery, show_names, paused, show_texture, &textures, orbit_cam, orbit_shot, autopilot, show_lines)
@@ -113,8 +114,9 @@ fn game_loop(term: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()
             match &mut screen {
                 Screen::Title(sel) => {
                     if let Some(next) =
-                        handle_title_event(ev, sel, &saves_cache, &mut world, &prefs)?
+                        handle_title_event(ev, sel, &saves_cache, &mut world, &mut prefs)?
                     {
+                        show_texture = prefs.surface != "wireframe";
                         if matches!(next, Screen::Playing) {
                             last_tick = Instant::now();
                         }
@@ -145,6 +147,11 @@ fn game_loop(term: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()
                     if handle_playing_event(ev, &mut input, &mut dense_stars, &mut show_orrery, &mut show_names, &mut show_texture, &mut show_lines, &mut orbit_cam, &mut orbit_shot, &mut autopilot, &mut paused, &mut world)? {
                         // Q: save prefs and return to title.
                         prefs.dense_stars = dense_stars;
+                        prefs.surface = if show_texture {
+                            crate::hud::panels::texture_mode().key().to_string()
+                        } else {
+                            "wireframe".to_string()
+                        };
                         write_prefs(&prefs);
                         push_save(&world.mission_file);
                         screen = Screen::Title(0);
@@ -236,6 +243,12 @@ fn game_loop(term: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()
 
             input.clear();
             last_tick += FRAME;
+            // Never run a backlog: after a slow frame (a big window, a heavy
+            // surface style) the game carries on from now instead of racing
+            // through the steps it missed.
+            if last_tick.elapsed() > FRAME * 3 {
+                last_tick = Instant::now();
+            }
         }
     }
 }
@@ -247,7 +260,7 @@ fn handle_title_event(
     sel: &mut usize,
     saves: &[SaveSlot],
     world: &mut World,
-    prefs: &Prefs,
+    prefs: &mut Prefs,
 ) -> io::Result<Option<Screen>> {
     let Event::Key(KeyEvent { code, modifiers, .. }) = ev else {
         return Ok(None);
@@ -266,6 +279,18 @@ fn handle_title_event(
         KeyCode::Down | KeyCode::Char('j') => {
             if *sel + 1 < TITLE_OPTIONS.len() { *sel += 1; }
         }
+        // Surfaces: Enter, space and the arrows step through the styles.
+        KeyCode::Left | KeyCode::Right | KeyCode::Char('h') | KeyCode::Enter | KeyCode::Char(' ')
+            if *sel == SURFACES_ITEM =>
+        {
+            use crate::config::SURFACES;
+            let i = SURFACES.iter().position(|s| *s == prefs.surface).unwrap_or(4);
+            let n = SURFACES.len();
+            let next = if code == KeyCode::Left || code == KeyCode::Char('h') { (i + n - 1) % n } else { (i + 1) % n };
+            prefs.surface = SURFACES[next].to_string();
+            apply_surface(prefs);
+            write_prefs(prefs);
+        }
         KeyCode::Enter | KeyCode::Char(' ') => match *sel {
             0 => return Ok(Some(start_new_game(world))),
             1 => return Ok(Some(load_slot(world, EPISODE_TWO_MISSION))),
@@ -275,7 +300,7 @@ fn handle_title_event(
                     sel: 0,
                 }));
             }
-            3 => return Err(io::Error::new(io::ErrorKind::Other, "quit")),
+            4 => return Err(io::Error::new(io::ErrorKind::Other, "quit")),
             _ => {}
         },
         KeyCode::Char('n') => return Ok(Some(start_new_game(world))),
@@ -289,6 +314,13 @@ fn handle_title_event(
     }
     let _ = prefs;
     Ok(None)
+}
+
+/// Set the surface style the saved setting names (wireframe keeps the last style).
+fn apply_surface(prefs: &Prefs) {
+    if let Some(m) = crate::hud::panels::TextureMode::from_key(&prefs.surface) {
+        crate::hud::panels::set_texture_mode(m);
+    }
 }
 
 fn handle_load_event(

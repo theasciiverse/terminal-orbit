@@ -236,21 +236,36 @@ fn raycast_planet(ray_origin: Vec3, ray_dir: Vec3, center: Vec3, radius: f64) ->
 
 /// How a planet's surface is drawn inside its rim (the rim is always Braille).
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum TextureMode { Half, Quarters, Sextants, Braille, Blocks }
+pub enum TextureMode { Half, Quarters, Sextants, Mosaic, Braille, Blocks }
 
 impl TextureMode {
-    const ALL: [TextureMode; 5] = [
+    pub const ALL: [TextureMode; 6] = [
         TextureMode::Half, TextureMode::Quarters, TextureMode::Sextants,
-        TextureMode::Braille, TextureMode::Blocks,
+        TextureMode::Mosaic, TextureMode::Braille, TextureMode::Blocks,
     ];
     pub fn name(self) -> &'static str {
         match self {
             TextureMode::Half     => "half blocks",
             TextureMode::Quarters => "quarters",
             TextureMode::Sextants => "sextants",
+            TextureMode::Mosaic   => "mosaic (blocks, sextants and wedges)",
             TextureMode::Braille  => "Braille on colour",
             TextureMode::Blocks   => "blocks",
         }
+    }
+    /// The word saved in the config file.
+    pub fn key(self) -> &'static str {
+        match self {
+            TextureMode::Half     => "half",
+            TextureMode::Quarters => "quarters",
+            TextureMode::Sextants => "sextants",
+            TextureMode::Mosaic   => "mosaic",
+            TextureMode::Braille  => "braille",
+            TextureMode::Blocks   => "blocks",
+        }
+    }
+    pub fn from_key(key: &str) -> Option<TextureMode> {
+        TextureMode::ALL.iter().copied().find(|m| m.key() == key)
     }
     /// Samples per cell, (columns, rows).
     fn grid(self) -> (usize, usize) {
@@ -258,6 +273,7 @@ impl TextureMode {
             TextureMode::Half     => (1, 2),
             TextureMode::Quarters => (2, 2),
             TextureMode::Sextants => (2, 3),
+            TextureMode::Mosaic   => (super::mosaic::SX, super::mosaic::SY),
             TextureMode::Braille  => (2, 4),
             TextureMode::Blocks   => (1, 1),
         }
@@ -268,6 +284,11 @@ static TEXTURE_MODE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 
 pub fn texture_mode() -> TextureMode {
     TextureMode::ALL[TEXTURE_MODE.load(std::sync::atomic::Ordering::Relaxed) % TextureMode::ALL.len()]
+}
+
+pub fn set_texture_mode(m: TextureMode) {
+    let i = TextureMode::ALL.iter().position(|x| *x == m).unwrap_or(0);
+    TEXTURE_MODE.store(i, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Step to the next drawing mode (the R key) and return it.
@@ -320,7 +341,7 @@ fn two_colour_glyph(mode: TextureMode, s: &[(u8, u8, u8)]) -> (char, Color, Colo
             let bits = (0..8).filter(|i| mask & (1 << i) != 0).map(|i| BIT[i]).sum::<u32>();
             char::from_u32(0x2800 + bits).unwrap_or('█')
         }
-        TextureMode::Blocks => '█',
+        TextureMode::Blocks | TextureMode::Mosaic => '█',
     };
     (ch, avg(&light), avg(&dark))
 }
@@ -420,63 +441,110 @@ fn render_planets_textured(
     // Braille dot bits by (column, row) inside a cell.
     const DOT: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
 
-    let buf = frame.buffer_mut();
-    for cy in 0..area.height {
-        for cx in 0..area.width {
-            // Eight samples per cell, one per Braille dot.
-            let mut hits = [[None; 4]; 2];
-            let mut n_hit = 0;
-            for (col, hits_col) in hits.iter_mut().enumerate() {
-                for (row, hit) in hits_col.iter_mut().enumerate() {
-                    let fx = cx as f64 + 0.25 + 0.5 * col as f64;
-                    let fy = cy as f64 + 0.125 + 0.25 * row as f64;
-                    *hit = sample(fx, fy);
-                    if hit.is_some() { n_hit += 1; }
-                }
-            }
-            if n_hit == 0 { continue; }
-
-            let Some(cell) = buf.cell_mut(ratatui::layout::Position { x: area.x + cx, y: area.y + cy }) else { continue };
-            if n_hit == 8 {
-                // Inside the planet: the surface in the chosen drawing mode.
-                let mode = texture_mode();
-                let (gc, gr) = mode.grid();
-                let samples: Vec<(u8, u8, u8)> = if mode == TextureMode::Braille {
-                    // Reuse the eight dot samples, in the glyph's bit order.
-                    (0..4).flat_map(|r| (0..2).map(move |c| (c, r)))
-                        .map(|(c, r)| hits[c][r].unwrap_or((0, 0, 0))).collect()
-                } else {
-                    let mut v = Vec::with_capacity(gc * gr);
-                    for r in 0..gr {
-                        for c in 0..gc {
-                            let fx = cx as f64 + (c as f64 + 0.5) / gc as f64;
-                            let fy = cy as f64 + (r as f64 + 0.5) / gr as f64;
-                            v.push(sample(fx, fy).unwrap_or((0, 0, 0)));
-                        }
-                    }
-                    v
-                };
-                let (ch, fg, bg) = two_colour_glyph(mode, &samples);
-                cell.set_char(ch);
-                cell.set_fg(fg);
-                cell.set_bg(bg);
-            } else {
-                // The rim: Braille dots where the planet is, so the edge is
-                // drawn as finely as the stars and ships around it.
-                let mut bits = 0u8;
-                let mut cols = Vec::with_capacity(8);
-                for col in 0..2 {
-                    for row in 0..4 {
-                        if let Some(c) = hits[col][row] {
-                            bits |= DOT[col][row];
-                            cols.push(c);
-                        }
-                    }
-                }
-                cell.set_char(char::from_u32(0x2800 + bits as u32).unwrap_or(' '));
-                cell.set_fg(average(&cols));
+    // One cell: its character, colour and (for the surface) background, or
+    // None where no planet is seen.
+    let mode = texture_mode();
+    let cell_out = |cx: u16, cy: u16| -> Option<(char, Color, Option<Color>)> {
+        // Eight samples per cell, one per Braille dot.
+        let mut hits = [[None; 4]; 2];
+        let mut n_hit = 0;
+        for (col, hits_col) in hits.iter_mut().enumerate() {
+            for (row, hit) in hits_col.iter_mut().enumerate() {
+                let fx = cx as f64 + 0.25 + 0.5 * col as f64;
+                let fy = cy as f64 + 0.125 + 0.25 * row as f64;
+                *hit = sample(fx, fy);
+                if hit.is_some() { n_hit += 1; }
             }
         }
+        if n_hit == 0 { return None; }
+
+        if mode == TextureMode::Mosaic {
+            // Sample the cell on the mosaic grid. All of it on the planet:
+            // the best character in two colours. Part of it: the edge as a
+            // shape against space, in the planet's colour.
+            use super::mosaic::{N, SX, SY};
+            let mut s = [(0u8, 0u8, 0u8); N];
+            let mut hit = 0u32;
+            let mut cols = Vec::with_capacity(N);
+            for r in 0..SY {
+                for c in 0..SX {
+                    let fx = cx as f64 + (c as f64 + 0.5) / SX as f64;
+                    let fy = cy as f64 + (r as f64 + 0.5) / SY as f64;
+                    if let Some(col) = sample(fx, fy) {
+                        hit |= 1 << (r * SX + c);
+                        s[r * SX + c] = col;
+                        cols.push(col);
+                    }
+                }
+            }
+            if hit == (1 << N) - 1 {
+                let (ch, f, b) = super::mosaic::best(&s);
+                return Some((ch, Color::Rgb(f.0, f.1, f.2), Some(Color::Rgb(b.0, b.1, b.2))));
+            }
+            return super::mosaic::best_outline(hit).map(|ch| (ch, average(&cols), None));
+        }
+
+        if n_hit == 8 {
+            // Inside the planet: the surface in the chosen drawing mode.
+            let (gc, gr) = mode.grid();
+            let samples: Vec<(u8, u8, u8)> = if mode == TextureMode::Braille {
+                // Reuse the eight dot samples, in the glyph's bit order.
+                (0..4).flat_map(|r| (0..2).map(move |c| (c, r)))
+                    .map(|(c, r)| hits[c][r].unwrap_or((0, 0, 0))).collect()
+            } else {
+                let mut v = Vec::with_capacity(gc * gr);
+                for r in 0..gr {
+                    for c in 0..gc {
+                        let fx = cx as f64 + (c as f64 + 0.5) / gc as f64;
+                        let fy = cy as f64 + (r as f64 + 0.5) / gr as f64;
+                        v.push(sample(fx, fy).unwrap_or((0, 0, 0)));
+                    }
+                }
+                v
+            };
+            let (ch, fg, bg) = two_colour_glyph(mode, &samples);
+            return Some((ch, fg, Some(bg)));
+        }
+
+        // The rim: Braille dots where the planet is, so the edge is drawn as
+        // finely as the stars and ships around it.
+        let mut bits = 0u8;
+        let mut cols = Vec::with_capacity(8);
+        for col in 0..2 {
+            for row in 0..4 {
+                if let Some(c) = hits[col][row] {
+                    bits |= DOT[col][row];
+                    cols.push(c);
+                }
+            }
+        }
+        Some((char::from_u32(0x2800 + bits as u32).unwrap_or(' '), average(&cols), None))
+    };
+
+    // The rows are shared out over the processor's cores.
+    let (wd, ht) = (area.width, area.height);
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(ht as usize).max(1);
+    let per = (ht as usize).div_ceil(threads);
+    let out: Vec<Vec<Option<(char, Color, Option<Color>)>>> = std::thread::scope(|sc| {
+        let cell_out = &cell_out;
+        let jobs: Vec<_> = (0..threads).map(|t| {
+            sc.spawn(move || {
+                let (y0, y1) = ((t * per) as u16, (((t + 1) * per).min(ht as usize)) as u16);
+                (y0..y1).flat_map(|cy| (0..wd).map(move |cx| (cx, cy)))
+                    .map(|(cx, cy)| cell_out(cx, cy)).collect::<Vec<_>>()
+            })
+        }).collect();
+        jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
+    });
+
+    let buf = frame.buffer_mut();
+    for (i, got) in out.into_iter().flatten().enumerate() {
+        let Some((ch, fg, bg)) = got else { continue };
+        let (cx, cy) = ((i % wd as usize) as u16, (i / wd as usize) as u16);
+        let Some(cell) = buf.cell_mut(ratatui::layout::Position { x: area.x + cx, y: area.y + cy }) else { continue };
+        cell.set_char(ch);
+        cell.set_fg(fg);
+        if let Some(bg) = bg { cell.set_bg(bg); }
     }
 }
 
@@ -895,6 +963,35 @@ fn waypoint_arrow(view: crate::math::Vec3, up: crate::math::Vec3, right: crate::
             6 => "↓",
             7 => "↘",
             _ => "→",
+        }
+    }
+}
+
+#[cfg(test)]
+mod speed {
+    use super::*;
+
+    /// Earth from close by, filling most of a full-screen window, in every
+    /// surface style: cargo test --release frame_speed -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn frame_speed() {
+        let mut world = World::new();
+        crate::physics::init_player(&mut world);
+        crate::planet_data::reset_planets(&mut world);
+        let textures = crate::renderer::texture::load_all_textures(std::path::Path::new("maps"));
+        let stars = crate::renderer::stars::all_stars();
+        let (pos, radius) = world.planets.iter().find(|p| p.name == "Earth").map(|p| (p.pos, p.radius)).unwrap();
+        world.player.pos = pos - Vec3::new(1.6 * radius, 0.0, 0.0);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(284, 70)).unwrap();
+        for _ in 0..TextureMode::ALL.len() {
+            let m = cycle_texture_mode();
+            let t = std::time::Instant::now();
+            for _ in 0..10 {
+                term.draw(|f| render(f, &world, &stars, false, false, false, false, true, &textures,
+                                     false, OrbitShot::Above, AutopilotMode::Off, false)).unwrap();
+            }
+            eprintln!("{:40} {:?} a frame", m.name(), t.elapsed() / 10);
         }
     }
 }

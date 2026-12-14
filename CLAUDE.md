@@ -78,7 +78,7 @@ BOOM_TIME=1.0s, CONSAGE=3.0s (console message fade), MAXDELTAT=0.1s
 | G | Orbit autopilot: flies to standard orbit (1.25 planet radii); in orbit G breaks orbit (climbs out to 3 radii, then hands back the helm and the cockpit view); while climbing G takes the helm at once |
 | C | Toggle third-person camera; in orbit cycles shot Above, shot Below, cockpit |
 | T | Toggle planet textures |
-| R | Cycle the planet surface drawing: half blocks, quarters, sextants, Braille on colour, blocks (rim always Braille) |
+| R | Cycle the planet surface drawing: half blocks, quarters, sextants, mosaic, Braille on colour, blocks; the title menu's Surfaces line sets the style a game starts in (`surface` in config.toml, default mosaic; wireframe there means textures off) |
 | B | Toggle constellation lines |
 | N | Toggle names (planets, targets, constellation labels) |
 | O | Toggle orrery |
